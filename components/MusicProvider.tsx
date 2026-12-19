@@ -26,6 +26,8 @@ export type MusicContextValue = {
   index: number;
   track: Track | null;
   playing: boolean;
+  /** True when the browser blocked autoplay; the next click/keypress starts it. */
+  autoplayBlocked: boolean;
   loading: string | null;
   error: string | null;
   time: number;
@@ -80,8 +82,11 @@ export default function MusicProvider({
   const hasCuedRef = useRef(false);
   const resolvedRef = useRef(new Map<string, string>()); // track key -> youtube id
   const failRef = useRef(0); // consecutive track failures, to stop runaway skipping
+  const pendingGestureRef = useRef(false); // waiting for a click/scroll/key to start audio
+  const gestureCleanupRef = useRef<(() => void) | null>(null);
 
   const [playerReady, setPlayerReady] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [queue, setQueue] = useState<Queue | null>(null);
   const [index, setIndex] = useState(0);
@@ -103,15 +108,105 @@ export default function MusicProvider({
 
   /* ---------- transport controls ---------- */
 
+  /** Drops the "waiting for a gesture" state and its listeners. */
+  const clearGestureUnlock = useCallback(() => {
+    pendingGestureRef.current = false;
+    setAutoplayBlocked(false);
+    gestureCleanupRef.current?.();
+    gestureCleanupRef.current = null;
+  }, []);
+
+  /** Start playback on the next click, keypress, touch or scroll anywhere,
+   *  unless the music tab's own controls already handle it. */
+  const armGestureUnlock = useCallback(() => {
+    pendingGestureRef.current = true;
+    setAutoplayBlocked(true);
+    if (gestureCleanupRef.current) return;
+
+    const events = ["pointerdown", "keydown", "touchstart", "touchend", "wheel", "scroll"] as const;
+
+    const cleanup = () => {
+      for (const type of events) {
+        window.removeEventListener(type, onGesture, true);
+      }
+      gestureCleanupRef.current = null;
+    };
+
+    const start = () => {
+      cleanup();
+      pendingGestureRef.current = false;
+      setAutoplayBlocked(false);
+      const audio = audioRef.current;
+      if (engineRef.current === "local" && audio?.getAttribute("src")) {
+        wantPlayRef.current = true;
+        audio.play().catch((err: unknown) => {
+          if ((err as { name?: string } | null)?.name === "NotAllowedError") {
+            // e.g. a scroll that didn't count as a gesture: wait for another
+            armGestureUnlock();
+            return;
+          }
+          wantPlayRef.current = false;
+        });
+      } else if (engineRef.current === "yt" && hasCuedRef.current) {
+        wantPlayRef.current = true;
+        playerRef.current?.playVideo();
+        // if the iframe player is also held back, the timeout re-arms
+        window.setTimeout(() => {
+          if (wantPlayRef.current && !playingRef.current) armGestureUnlock();
+        }, 1500);
+      } else if (queueRef.current) {
+        wantPlayRef.current = true;
+        setReloadTick((n) => n + 1);
+      } else {
+        void playDefaultRef.current?.();
+      }
+    };
+
+    const onGesture = (e: Event) => {
+      if (!pendingGestureRef.current) {
+        cleanup();
+        return;
+      }
+      const target = e.target instanceof Element ? e.target : null;
+      // keys inside the music tab go through its own shortcuts; its buttons
+      // call play/toggle themselves
+      if (e.type === "keydown") {
+        if (target?.closest(".music")) return;
+      } else if (e.type !== "scroll" && e.type !== "wheel" && target?.closest(".music button")) {
+        return;
+      }
+      start();
+    };
+
+    for (const type of events) {
+      window.addEventListener(type, onGesture, { capture: true, passive: true });
+    }
+    gestureCleanupRef.current = cleanup;
+  }, []);
+
+  const startLocal = useCallback(
+    (audio: HTMLAudioElement) => {
+      wantPlayRef.current = true;
+      audio.play().catch((err: unknown) => {
+        if ((err as { name?: string } | null)?.name === "NotAllowedError") {
+          // no user gesture yet: keep wanting to play and retry on first input
+          armGestureUnlock();
+          return;
+        }
+        wantPlayRef.current = false;
+        setPlaying(false);
+      });
+    },
+    [armGestureUnlock],
+  );
+
   const play = useCallback(() => {
     wantPlayRef.current = true;
     setError(null);
     if (engineRef.current === "local") {
       const audio = audioRef.current;
       if (audio?.getAttribute("src")) {
-        audio.play().catch(() => {
-          wantPlayRef.current = false;
-        });
+        startLocal(audio);
       }
       return;
     }
@@ -122,20 +217,18 @@ export default function MusicProvider({
     // nothing loaded yet: retry the current track, or start the default
     if (queueRef.current) setReloadTick((n) => n + 1);
     else void playDefaultRef.current?.();
-  }, []);
+  }, [startLocal]);
 
   const toggle = useCallback(() => {
     if (engineRef.current === "local") {
       const audio = audioRef.current;
       if (!audio || !audio.getAttribute("src")) return;
       if (audio.paused) {
-        wantPlayRef.current = true;
         setError(null);
-        audio.play().catch(() => {
-          wantPlayRef.current = false;
-        });
+        startLocal(audio);
       } else {
         wantPlayRef.current = false;
+        clearGestureUnlock();
         audio.pause();
       }
       return;
@@ -144,6 +237,7 @@ export default function MusicProvider({
     if (engineRef.current === "yt" && hasCuedRef.current && player) {
       if (player.getPlayerState() === YT_STATE.PLAYING) {
         wantPlayRef.current = false;
+        clearGestureUnlock();
         player.pauseVideo();
       } else {
         wantPlayRef.current = true;
@@ -153,7 +247,7 @@ export default function MusicProvider({
       return;
     }
     play();
-  }, [play]);
+  }, [clearGestureUnlock, play, startLocal]);
 
   const seek = useCallback((seconds: number) => {
     if (engineRef.current === "local") {
@@ -341,6 +435,30 @@ export default function MusicProvider({
   const playDefaultRef = useRef(playDefault);
   playDefaultRef.current = playDefault;
 
+  // Load the default playlist quietly so it's ready and shown, but playback
+  // only starts on the first click, scroll or keypress.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const local = await fetchLocalPlaylist();
+      if (cancelled || queueRef.current || wantPlayRef.current) return;
+      if (local) {
+        applyQueue(local, false);
+      } else {
+        const res = await loadLink(DEFAULT_PLAYLIST_URL, false);
+        if (cancelled || queueRef.current || wantPlayRef.current) return;
+        if (!res.ok) {
+          setLoading(null);
+          setError(res.error);
+        }
+      }
+      if (!cancelled && !wantPlayRef.current) armGestureUnlock();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyQueue, loadLink, armGestureUnlock]);
+
   /* ---------- youtube player lifecycle ---------- */
 
   useEffect(() => {
@@ -383,6 +501,10 @@ export default function MusicProvider({
               switch (e.data) {
                 case YT_STATE.PLAYING:
                   failRef.current = 0;
+                  pendingGestureRef.current = false;
+                  setAutoplayBlocked(false);
+                  gestureCleanupRef.current?.();
+                  gestureCleanupRef.current = null;
                   setPlaying(true);
                   setLoading(null);
                   break;
@@ -455,6 +577,10 @@ export default function MusicProvider({
     const onPlay = () => {
       if (!mine()) return;
       failRef.current = 0;
+      pendingGestureRef.current = false;
+      setAutoplayBlocked(false);
+      gestureCleanupRef.current?.();
+      gestureCleanupRef.current = null;
       setPlaying(true);
       setLoading(null);
     };
@@ -489,6 +615,8 @@ export default function MusicProvider({
       audio.removeAttribute("src");
       audio.load();
       audioRef.current = null;
+      gestureCleanupRef.current?.();
+      gestureCleanupRef.current = null;
     };
   }, []);
 
@@ -515,11 +643,7 @@ export default function MusicProvider({
       audio.src = current.src;
       audio.load();
       if (wantPlayRef.current) {
-        audio.play().catch(() => {
-          // autoplay blocked: stay paused until the user presses play
-          wantPlayRef.current = false;
-          setPlaying(false);
-        });
+        startLocal(audio);
       }
       return;
     }
@@ -568,6 +692,18 @@ export default function MusicProvider({
       if (wantPlayRef.current) {
         setLoading("buffering…");
         player.loadVideoById(videoId);
+        // if the browser's autoplay policy holds the player back, unlock it
+        // on the next click/keypress
+        window.setTimeout(() => {
+          if (
+            !cancelled &&
+            wantPlayRef.current &&
+            engineRef.current === "yt" &&
+            !playingRef.current
+          ) {
+            armGestureUnlock();
+          }
+        }, 2000);
       } else {
         setLoading(null);
         player.cueVideoById(videoId);
@@ -599,7 +735,7 @@ export default function MusicProvider({
     return () => {
       cancelled = true;
     };
-  }, [queue, index, playerReady, reloadTick]);
+  }, [queue, index, playerReady, reloadTick, startLocal, armGestureUnlock]);
 
   // (local tracks update time/duration through their own audio events)
   // poll position while the youtube engine is playing
@@ -625,6 +761,7 @@ export default function MusicProvider({
       return;
     }
     wantPlayRef.current = false;
+    clearGestureUnlock();
     stopPlayback();
     resolvedRef.current.clear();
     failRef.current = 0;
@@ -635,7 +772,7 @@ export default function MusicProvider({
     setError(null);
     setTime(0);
     setDuration(0);
-  }, [resetSignal, stopPlayback]);
+  }, [resetSignal, stopPlayback, clearGestureUnlock]);
 
   const value = useMemo<MusicContextValue>(
     () => ({
@@ -643,6 +780,7 @@ export default function MusicProvider({
       index,
       track,
       playing,
+      autoplayBlocked,
       loading,
       error,
       time,
@@ -663,6 +801,7 @@ export default function MusicProvider({
       index,
       track,
       playing,
+      autoplayBlocked,
       loading,
       error,
       time,

@@ -6,6 +6,7 @@
   --matrix: #00ff41;
   --err: #e5604d;
   --shrink: 0.9s cubic-bezier(0.65, 0, 0.2, 1);
+  --page-pad: clamp(1.5rem, 6vw, 4rem);
 }
 
 *,
@@ -97,7 +98,7 @@ body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: clamp(1.5rem, 6vw, 4rem);
+  padding: var(--page-pad);
 }
 
 /* Fullscreen takeover shown by the `reset` command: a fresh, empty terminal. */
@@ -136,6 +137,14 @@ body {
   height: min(17.6rem, 60dvh);
   border-color: var(--gold-dim);
   translate: var(--x, 0px) var(--y, 0px);
+  animation: window-drop 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* the terminal drops into its windowed spot once the boot sequence is done */
+@keyframes window-drop {
+  from { transform: translateY(-2.25rem); opacity: 0; }
+  60%  { opacity: 1; }
+  to   { transform: none; opacity: 1; }
 }
 
 .titlebar {
@@ -408,6 +417,58 @@ body {
 
 .term--fit {
   flex: none;
+}
+
+/* ---------- hero (the first screen of the page) ---------- */
+
+/* Fills the whole first viewport so the page opens on blank black behind the
+   terminal; every content section is shoved one screen down. The negative
+   margins cancel the .page-body padding so the hero is full-bleed. */
+.hero {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: calc(-1 * var(--page-pad)) calc(-1 * var(--page-pad)) 0;
+  padding: 0 1rem 1.25rem;
+}
+
+/* Sits just below the floating terminal window (centered, height
+   min(17.6rem, 60dvh)) so the two never overlap, and scales to fit whatever
+   room is left above the scroll hint. */
+.hero-art {
+  flex: none;
+  margin: calc(50dvh + min(8.8rem, 30dvh) + 1rem) 0 0;
+  font-family: inherit;
+  font-size: clamp(
+    0.5rem,
+    calc((50dvh - min(8.8rem, 30dvh) - 4.5rem) / 19.5),
+    0.8125rem
+  );
+  line-height: 1.05;
+  color: var(--gold);
+  white-space: pre;
+  user-select: none;
+}
+
+.hero-hint {
+  margin: auto 0 0;
+  padding-top: 1rem;
+  color: var(--gold-dim);
+  font-size: 0.8125rem;
+  letter-spacing: 0.06em;
+  opacity: 0;
+  transition: opacity 0.8s ease-out;
+}
+
+.hero-hint--shown {
+  opacity: 1;
+  animation: hint-bob 2.8s ease-in-out 0.8s infinite;
+}
+
+@keyframes hint-bob {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(0.25rem); }
 }
 
 /* ---------- page content ---------- */
@@ -966,5 +1027,12 @@ body {
   .reset-screen,
   .tabmenu {
     animation: none;
+  }
+  .window--small,
+  .hero-hint--shown {
+    animation: none;
+  }
+  .hero-hint {
+    transition: none;
   }
 }

@@ -1,6 +1,5 @@
 "use client";
 
-import { useEffect, useRef } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useMusic } from "../MusicProvider";
 
@@ -12,17 +11,18 @@ function fmt(seconds: number): string {
 /** The music tab: plays the default playlist, or whatever a `play <link>` queued. */
 export default function Music() {
   const music = useMusic();
-  const { queue, index, track, playing, loading, error, time, duration, volume } =
-    music;
-
-  // nothing queued yet: load the default playlist and start it
-  const askedDefault = useRef(false);
-  useEffect(() => {
-    if (!queue && !loading && !askedDefault.current) {
-      askedDefault.current = true;
-      void music.playDefault();
-    }
-  }, [queue, loading, music.playDefault]); // eslint-disable-line react-hooks/exhaustive-deps
+  const {
+    queue,
+    index,
+    track,
+    playing,
+    autoplayBlocked,
+    loading,
+    error,
+    time,
+    duration,
+    volume,
+  } = music;
 
   const total = duration || track?.duration || 0;
   const pct = total > 0 ? Math.min(100, (time / total) * 100) : 0;
@@ -86,13 +86,16 @@ export default function Music() {
         {track?.artist && <div className="dim">{track.artist}</div>}
         {queue && (
           <div className="dim music-meta">
-            {queue.title} · track {index + 1}/{queue.tracks.length} · &gt;play
+            {queue.title} · track {index + 1}/{queue.tracks.length} · play
             [link] in the shell
           </div>
         )}
       </div>
 
       {loading && <div className="line dim">{loading}</div>}
+      {autoplayBlocked && !playing && !loading && (
+        <div className="line dim">click, scroll or press any key to start the music</div>
+      )}
       {error && <div className="line out-line--error">{error}</div>}
 
       <div className="music-progress">

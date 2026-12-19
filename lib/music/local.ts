@@ -1,10 +1,10 @@
 import type { Queue } from "./types";
 
 /**
- * The default playlist can be pre-downloaded into public/music/default by the
- * "Sync default playlist" GitHub Action (scripts/sync-default-playlist.mjs).
- * When that folder exists the player uses those files directly, so the
- * default playlist starts instantly with no network lookup.
+ * The default playlist can be pre-downloaded into public/music/default with
+ * `npm run sync:music` (scripts/sync-default-playlist.mjs). When that folder
+ * exists the player uses those files directly, so the default playlist starts
+ * instantly with no network lookup.
  */
 export const LOCAL_PLAYLIST_URL = "/music/default";
 export const LOCAL_PLAYLIST_MANIFEST = `${LOCAL_PLAYLIST_URL}/manifest.json`;

@@ -4,21 +4,21 @@
  * into public/music/default so the player can start it instantly from local
  * files instead of streaming it.
  *
- *   node scripts/sync-default-playlist.mjs [--limit N] [--out DIR]
+ * Run it on your machine whenever you change the playlist in defaults.ts:
  *
- * Needs `yt-dlp` (with ffmpeg available) on PATH. This runs in the
- * "Sync default playlist" GitHub Action whenever defaults.ts changes; the
- * result (audio + manifest.json) is committed back to the repo.
+ *   npm run sync:music              (all tracks, up to TRACK_LIMIT)
+ *   npm run sync:music -- --limit 5 (just a few, for a quick test)
+ *
+ * It needs `yt-dlp` (and ffmpeg) installed and on PATH, and the playlist's
+ * source must be a public Spotify or YouTube link. The result (audio files +
+ * manifest.json) goes into public/music/default; commit that folder to ship it.
  */
-import { execFile, spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { spawn } from "node:child_process";
 import { mkdir, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
@@ -218,8 +218,9 @@ async function resolvePlaylist(link, limit) {
 const COOKIES_TMP = process.env.YT_COOKIES
   ? path.join(os.tmpdir(), `yt-cookies-${process.pid}.txt`)
   : null;
+const HAS_BOT_HINT = /not a bot|confirm you.{0,3}re not|sign in to confirm/i;
 
-function downloadAudio(videoId, outBase) {
+function downloadAudio(videoId, outBase, playerClient) {
   return new Promise((resolve, reject) => {
     const args = [
       "-x",
@@ -241,6 +242,7 @@ function downloadAudio(videoId, outBase) {
       `https://www.youtube.com/watch?v=${videoId}`,
     ];
     if (COOKIES_TMP) args.push("--cookies", COOKIES_TMP);
+    if (playerClient) args.push("--extractor-args", `youtube:player_client=${playerClient}`);
     const child = spawn("yt-dlp", args, { stdio: ["ignore", "pipe", "pipe"] });
     let err = "";
     child.stderr.on("data", (d) => (err = (err + d).slice(-2000)));
@@ -252,18 +254,38 @@ function downloadAudio(videoId, outBase) {
   });
 }
 
-/** YouTube sometimes answers video data with a transient 403, so retry a bit. */
-async function downloadAudioWithRetry(videoId, outBase, attempts = 3) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** YouTube sometimes answers with a transient 403, so retry the normal client
+ *  a couple of times; if it bot-checks us, try other player clients instead. */
+async function downloadAudioWithRetry(videoId, outBase) {
   let lastError;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
+  let botChecked = false;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      await downloadAudio(videoId, outBase);
+      await downloadAudio(videoId, outBase, null);
       return;
     } catch (e) {
       lastError = e;
-      if (attempt < attempts) {
-        await new Promise((r) => setTimeout(r, 2000 * attempt));
+      botChecked = HAS_BOT_HINT.test(e.message ?? "");
+      if (botChecked) break;
+      if (attempt < 3) await sleep(1500 * attempt);
+    }
+  }
+
+  if (botChecked) {
+    for (const client of ["tv", "web_embedded"]) {
+      try {
+        await downloadAudio(videoId, outBase, client);
+        return;
+      } catch (e) {
+        lastError = e;
       }
+    }
+    if (!COOKIES_TMP) {
+      lastError.message +=
+        " — YouTube asked for sign-in; try from a normal home connection, or set YT_COOKIES to a cookies.txt file";
     }
   }
   throw lastError;

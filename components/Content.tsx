@@ -1,3 +1,5 @@
+import Hero from "./Hero";
+
 const LINKS = [
   { label: "a dark room", note: "pretty good game", href: "https://adarkroom.doublespeakgames.com/" },
   { label: "last.fm", note: "i like watching my mood swings", href: "https://www.last.fm/" },
@@ -16,7 +18,9 @@ const TIERS = [
 
 export default function Content() {
   return (
-    <div className="content">
+    <>
+      <Hero />
+      <div className="content">
       <p className="hint">type help in the terminal ^^</p>
 
       <section data-section="about">
@@ -149,6 +153,7 @@ export default function Content() {
         <p>best viewed at 3am</p>
         <p>no cookies were harmed</p>
       </footer>
-    </div>
+      </div>
+    </>
   );
 }
