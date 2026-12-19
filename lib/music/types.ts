@@ -9,18 +9,28 @@ export type ParsedLink = {
 };
 
 /** One entry in the play queue. `videoId` is null for Spotify tracks whose
- *  YouTube match is looked up lazily the first time they're played. */
+ *  YouTube match is looked up lazily the first time they're played.
+ *  `src` is set for tracks from the pre-downloaded local playlist. */
 export type Track = {
   key: string;
   videoId: string | null;
+  src?: string;
   title: string;
   artist: string;
   duration: number; // seconds, 0 when unknown
 };
 
+/** Where a queue came from. "local" means the bundled default playlist. */
+export type QueueSource = {
+  provider: MusicProvider | "local";
+  kind: LinkKind | "local";
+  id: string;
+  url: string;
+};
+
 /** A playlist or single track loaded into the player. */
 export type Queue = {
-  source: ParsedLink & { url: string };
+  source: QueueSource;
   title: string;
   tracks: Track[];
 };

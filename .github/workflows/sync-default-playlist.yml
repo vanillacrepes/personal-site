@@ -1,0 +1,60 @@
+name: Sync default playlist
+
+on:
+  push:
+    paths:
+      - lib/music/defaults.ts
+      - scripts/sync-default-playlist.mjs
+      - .github/workflows/sync-default-playlist.yml
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max tracks to download (blank = TRACK_LIMIT from defaults.ts)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-default-playlist
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # ffmpeg extracts/transcodes audio; yt-dlp fetches it.
+      - name: Install ffmpeg and yt-dlp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          sudo curl -fsSL -o /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+          sudo chmod a+rx /usr/local/bin/yt-dlp
+          yt-dlp --version
+
+      - name: Download default playlist
+        env:
+          # Optional: set a YT_COOKIES repository secret (Netscape cookie-file
+          # contents) if YouTube starts demanding sign-in on the runner's IP.
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          node scripts/sync-default-playlist.mjs ${{ inputs.limit && format('--limit {0}', inputs.limit) || '' }}
+
+      - name: Commit refreshed audio
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/music/default
+          if git diff --cached --quiet; then
+            echo "Default playlist unchanged."
+            exit 0
+          fi
+          git commit -m "Sync default playlist audio"
+          git push
