@@ -524,6 +524,18 @@ body {
 
 /* ---------- music app ---------- */
 
+/* YouTube's IFrame player lives here. It must stay rendered (not display:none)
+   so audio keeps playing while other tabs are open, so it sits offscreen. */
+.yt-host {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 160px;
+  height: 90px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .music {
   flex: 1;
   min-width: 0;

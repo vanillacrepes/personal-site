@@ -1,18 +1,12 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { parseLink } from "@/lib/music/links";
 import { TRACK_LIMIT } from "@/lib/music/defaults";
 import type { Queue, SearchHit, Track } from "@/lib/music/types";
 
 /**
- * Server-side music helpers. Audio is extracted with yt-dlp, which must be on
- * PATH (or pointed to with YTDLP_PATH). Everything is cached in process memory
- * for a short while; nothing is persisted.
+ * Server-side link resolution for the client-side YouTube player.
+ * Everything here is plain `fetch` (no binaries), so it runs on serverless
+ * hosts. Audio itself is streamed by YouTube's IFrame player in the browser.
  */
-
-const execFileAsync = promisify(execFile);
-const YTDLP = process.env.YTDLP_PATH || "yt-dlp";
-const MAX_BUFFER = 32 * 1024 * 1024;
 
 export class MusicError extends Error {
   status: number;
@@ -22,29 +16,25 @@ export class MusicError extends Error {
   }
 }
 
-async function ytdlp(args: string[]): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync(YTDLP, args, {
-      maxBuffer: MAX_BUFFER,
-      windowsHide: true,
-      timeout: 60_000,
-    });
-    return stdout;
-  } catch (err) {
-    const e = err as { killed?: boolean; message?: string; stderr?: string };
-    const why = e.killed ? "timed out" : "yt-dlp failed";
-    console.error(`[music] ${why}:`, (e.stderr || e.message || "").slice(0, 500));
-    throw new MusicError("could not reach youtube right now. try again in a moment.");
-  }
-}
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
-async function ytdlpJson<T>(args: string[]): Promise<T> {
-  const out = await ytdlp(args);
+async function getText(url: string, label: string): Promise<string> {
+  let res: Response;
   try {
-    return JSON.parse(out) as T;
+    res = await fetch(url, {
+      headers: {
+        "user-agent": UA,
+        "accept-language": "en-US,en;q=0.9",
+        cookie: "CONSENT=YES+1",
+      },
+      cache: "no-store",
+    });
   } catch {
-    throw new MusicError("got an unexpected answer from youtube.");
+    throw new MusicError(`could not reach ${label} right now. try again in a moment.`);
   }
+  if (!res.ok) throw new MusicError(`${label} didn't return anything readable.`);
+  return res.text();
 }
 
 /* ---------- tiny TTL cache ---------- */
@@ -63,47 +53,39 @@ function ttlCache<T>(ttlMs: number) {
     },
     set(key: string, value: T) {
       map.set(key, { at: Date.now(), value });
-      // keep the maps from growing forever
       if (map.size > 500) {
         const oldest = map.keys().next().value;
         if (oldest !== undefined) map.delete(oldest);
       }
-    },
-    delete(key: string) {
-      map.delete(key);
     },
   };
 }
 
 const queueCache = ttlCache<Queue>(30 * 60_000);
 const searchCache = ttlCache<SearchHit | null>(24 * 60 * 60_000);
-const streamCache = ttlCache<string>(25 * 60_000); // googlevideo URLs expire in ~6h
 
-/* ---------- youtube ---------- */
+/* ---------- youtube (oEmbed + RSS) ---------- */
 
-type FlatEntry = {
-  id?: string;
-  title?: string;
-  uploader?: string;
-  channel?: string;
-  duration?: number | null;
-};
+const decode = (s: string) =>
+  s
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
 
-type FlatResult = FlatEntry & {
-  _type?: string;
-  entries?: FlatEntry[];
-  title?: string;
-};
-
-function toTrack(entry: FlatEntry): Track | null {
-  if (!entry.id) return null;
-  return {
-    key: `yt:${entry.id}`,
-    videoId: entry.id,
-    title: entry.title || "untitled",
-    artist: entry.uploader || entry.channel || "",
-    duration: Math.max(0, Math.round(entry.duration ?? 0)),
-  };
+async function oEmbed(videoId: string): Promise<{ title: string; author: string }> {
+  const watch = `https://www.youtube.com/watch?v=${videoId}`;
+  const text = await getText(
+    `https://www.youtube.com/oembed?url=${encodeURIComponent(watch)}&format=json`,
+    "youtube",
+  );
+  try {
+    const data = JSON.parse(text) as { title?: string; author_name?: string };
+    return { title: data.title || "untitled", author: data.author_name || "" };
+  } catch {
+    throw new MusicError("youtube didn't return anything readable.");
+  }
 }
 
 async function resolveYouTube(
@@ -111,42 +93,61 @@ async function resolveYouTube(
   id: string,
   url: string,
 ): Promise<Queue> {
-  const target =
-    kind === "playlist"
-      ? `https://www.youtube.com/playlist?list=${id}`
-      : `https://www.youtube.com/watch?v=${id}`;
-
-  const args = ["--flat-playlist", "-J"];
-  if (kind === "playlist") args.push("--playlist-end", String(TRACK_LIMIT));
-  else args.push("--no-playlist");
-  args.push(target);
-
-  const json = await ytdlpJson<FlatResult>(args);
-
   if (kind === "video") {
-    const track = toTrack(json.entries?.[0] ?? json);
-    if (!track) throw new MusicError("that youtube video could not be read.", 400);
+    const { title, author } = await oEmbed(id);
+    const track: Track = {
+      key: `yt:${id}`,
+      videoId: id,
+      title,
+      artist: author,
+      duration: 0,
+    };
     return {
       source: { provider: "youtube", kind, id, url },
-      title: track.title,
+      title,
       tracks: [track],
     };
   }
 
-  const tracks = (json.entries ?? [])
-    .map(toTrack)
-    .filter((t): t is Track => t !== null);
-  if (!tracks.length) {
-    throw new MusicError("that playlist is empty or private.", 400);
+  // RSS feed lists the most recent 15 entries of a playlist (no API key needed)
+  const xml = await getText(
+    `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(id)}`,
+    "youtube",
+  );
+  const tracks: Track[] = [];
+  for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+    const body = m[1];
+    const videoId = body.match(/<yt:videoId>(.*?)<\/yt:videoId>/)?.[1];
+    if (!videoId) continue;
+    const title = decode(body.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "") || "untitled";
+    const artist = decode(body.match(/<author>\s*<name>([\s\S]*?)<\/name>/)?.[1] ?? "");
+    tracks.push({ key: `yt:${videoId}`, videoId, title, artist, duration: 0 });
   }
+  if (!tracks.length) throw new MusicError("that playlist is empty or private.", 400);
+  const feedTitle = decode(xml.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "") || "youtube playlist";
   return {
     source: { provider: "youtube", kind, id, url },
-    title: json.title || "youtube playlist",
-    tracks,
+    title: feedTitle,
+    tracks: tracks.slice(0, TRACK_LIMIT),
   };
 }
 
-/** Finds the first YouTube result for a free-text query (artist + title). */
+/* ---------- search (youtube results page, no API key) ---------- */
+
+type YtVideoRenderer = {
+  videoId?: string;
+  title?: { runs?: { text?: string }[]; simpleText?: string };
+  ownerText?: { runs?: { text?: string }[] };
+  lengthText?: { simpleText?: string };
+};
+
+function parseLength(text: string | undefined): number {
+  if (!text) return 0;
+  const parts = text.split(":").map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+
 export async function searchTrack(query: string): Promise<SearchHit | null> {
   const clean = query.trim().slice(0, 200);
   if (!clean) return null;
@@ -156,20 +157,22 @@ export async function searchTrack(query: string): Promise<SearchHit | null> {
 
   let hit: SearchHit | null = null;
   try {
-    const json = await ytdlpJson<FlatResult>([
-      "--flat-playlist",
-      "-J",
-      `ytsearch1:${clean}`,
-    ]);
-    const entry = json.entries?.[0];
-    const track = entry ? toTrack(entry) : null;
-    if (track?.videoId) {
-      hit = {
-        videoId: track.videoId,
-        title: track.title,
-        artist: track.artist,
-        duration: track.duration,
-      };
+    const html = await getText(
+      `https://www.youtube.com/results?search_query=${encodeURIComponent(clean)}&hl=en&gl=US`,
+      "youtube",
+    );
+    const data = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
+    if (data) {
+      const parsed = JSON.parse(data[1]);
+      const first = findFirst(parsed, "videoRenderer") as YtVideoRenderer | undefined;
+      if (first?.videoId) {
+        hit = {
+          videoId: first.videoId,
+          title: first.title?.runs?.map((r) => r.text).join("") || first.title?.simpleText || clean,
+          artist: first.ownerText?.runs?.[0]?.text || "",
+          duration: parseLength(first.lengthText?.simpleText),
+        };
+      }
     }
   } catch {
     hit = null;
@@ -178,26 +181,18 @@ export async function searchTrack(query: string): Promise<SearchHit | null> {
   return hit;
 }
 
-/** Resolves the direct audio stream URL for a YouTube video id. */
-export async function getStreamUrl(videoId: string, fresh = false): Promise<string> {
-  if (!fresh) {
-    const cached = streamCache.get(videoId);
-    if (cached) return cached;
+/** Depth-first search for the first object under the given key. */
+function findFirst(root: unknown, key: string): unknown {
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    const obj = node as Record<string, unknown>;
+    if (key in obj) return obj[key];
+    const children = Object.values(obj);
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
   }
-  const out = await ytdlp([
-    "-f",
-    "bestaudio[ext=m4a]/bestaudio",
-    "-g",
-    "--no-playlist",
-    `https://www.youtube.com/watch?v=${videoId}`,
-  ]);
-  const url = out
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.startsWith("http"));
-  if (!url) throw new MusicError("no audio stream could be extracted for that video.");
-  streamCache.set(videoId, url);
-  return url;
+  return undefined;
 }
 
 /* ---------- spotify (embed metadata only) ---------- */
@@ -210,7 +205,6 @@ type SpotifyTrackItem = {
 };
 
 type SpotifyEntity = {
-  type?: string;
   name?: string;
   title?: string;
   uri?: string;
@@ -220,22 +214,24 @@ type SpotifyEntity = {
 };
 
 async function fetchSpotifyEntity(id: string, kind: string): Promise<SpotifyEntity> {
-  const res = await fetch(`https://open.spotify.com/embed/${kind}/${id}`, {
-    headers: { "user-agent": "Mozilla/5.0 (compatible; ephemera-player)" },
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    throw new MusicError("that spotify link could not be opened.", 400);
+  let res: Response;
+  try {
+    res = await fetch(`https://open.spotify.com/embed/${kind}/${id}`, {
+      headers: { "user-agent": UA },
+      cache: "no-store",
+    });
+  } catch {
+    throw new MusicError("could not reach spotify right now. try again in a moment.");
   }
+  if (!res.ok) throw new MusicError("that spotify link could not be opened.", 400);
   const html = await res.text();
   const match = html.match(
     /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/,
   );
-  if (!match) throw new MusicError("spotify didn't return anything readable.", 502);
   try {
-    const data = JSON.parse(match[1]);
-    const entity: SpotifyEntity | undefined =
-      data?.props?.pageProps?.state?.data?.entity;
+    const entity: SpotifyEntity | undefined = match
+      ? JSON.parse(match[1])?.props?.pageProps?.state?.data?.entity
+      : undefined;
     if (!entity) throw new Error("no entity");
     return entity;
   } catch {
@@ -322,20 +318,14 @@ export async function resolveLink(input: string): Promise<Queue> {
   const cached = queueCache.get(cacheKey);
   if (cached) return cached;
 
-  let queue: Queue;
-  if (parsed.provider === "youtube") {
-    queue = await resolveYouTube(
-      parsed.kind as "video" | "playlist",
-      parsed.id,
-      input.trim(),
-    );
-  } else {
-    queue = await resolveSpotify(
-      parsed.kind as "track" | "playlist" | "album",
-      parsed.id,
-      input.trim(),
-    );
-  }
+  const queue =
+    parsed.provider === "youtube"
+      ? await resolveYouTube(parsed.kind as "video" | "playlist", parsed.id, input.trim())
+      : await resolveSpotify(
+          parsed.kind as "track" | "playlist" | "album",
+          parsed.id,
+          input.trim(),
+        );
   queueCache.set(cacheKey, queue);
   return queue;
 }

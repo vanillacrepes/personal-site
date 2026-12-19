@@ -12,6 +12,8 @@ import {
 import type { ReactNode } from "react";
 import { parseLink } from "@/lib/music/links";
 import { DEFAULT_PLAYLIST_URL } from "@/lib/music/defaults";
+import { loadYouTubeApi, YT_STATE } from "@/lib/music/youtube";
+import type { YTPlayer } from "@/lib/music/youtube";
 import type { Queue, Track } from "@/lib/music/types";
 
 export type LoadResult =
@@ -23,13 +25,11 @@ export type MusicContextValue = {
   index: number;
   track: Track | null;
   playing: boolean;
-  /** Short status line while a link or track is being resolved, else null. */
   loading: string | null;
   error: string | null;
   time: number;
   duration: number;
   volume: number;
-  /** Replaces the queue with whatever a YouTube/Spotify link points at. */
   loadLink: (link: string, autoplay?: boolean) => Promise<LoadResult>;
   /** Loads and starts (or resumes) the default playlist. Returns null if it resumed. */
   playDefault: () => Promise<LoadResult | null>;
@@ -53,6 +53,12 @@ export function useMusic(): MusicContextValue {
 const VOLUME_KEY = "ephemera:volume";
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
+/**
+ * Owns playback for every tab. Audio is handled by YouTube's IFrame player
+ * running in the browser (no server proxy), so it works on static/serverless
+ * hosting. Server routes are only used to turn links into track lists and to
+ * match Spotify tracks to YouTube videos.
+ */
 export default function MusicProvider({
   children,
   resetSignal = 0,
@@ -60,29 +66,14 @@ export default function MusicProvider({
   children: ReactNode;
   resetSignal?: number;
 }) {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playerRef = useRef<YTPlayer | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
   const wantPlayRef = useRef(false);
+  const hasCuedRef = useRef(false);
   const resolvedRef = useRef(new Map<string, string>()); // track key -> youtube id
   const failRef = useRef(0); // consecutive track failures, to stop runaway skipping
-  // in-memory audio for upcoming tracks: videoId -> blob object URL
-  const blobRef = useRef(new Map<string, string>());
-  const blobOrderRef = useRef<string[]>([]);
-  const prefetchingRef = useRef(new Map<string, Promise<void>>());
-  const genRef = useRef(0); // bumped when the queue changes, cancels prefetches
 
-  const revokeBlob = (videoId: string) => {
-    const url = blobRef.current.get(videoId);
-    if (!url) return;
-    blobRef.current.delete(videoId);
-    blobOrderRef.current = blobOrderRef.current.filter((v) => v !== videoId);
-    // never pull the rug out from under the track that's loaded right now
-    if (audioRef.current?.src !== url) URL.revokeObjectURL(url);
-  };
-
-  const clearBlobs = () => {
-    for (const videoId of [...blobRef.current.keys()]) revokeBlob(videoId);
-  };
-
+  const [playerReady, setPlayerReady] = useState(false);
   const [queue, setQueue] = useState<Queue | null>(null);
   const [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -94,59 +85,55 @@ export default function MusicProvider({
 
   const queueRef = useRef<Queue | null>(null);
   const indexRef = useRef(0);
+  const playingRef = useRef(false);
   queueRef.current = queue;
   indexRef.current = index;
+  playingRef.current = playing;
 
   const track = queue?.tracks[index] ?? null;
 
   /* ---------- transport controls ---------- */
 
   const toggle = useCallback(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    if (!audio.getAttribute("src")) {
-      // nothing loaded yet: start whatever should be playing
+    const player = playerRef.current;
+    if (!player) return;
+    if (!hasCuedRef.current) {
       if (!queueRef.current) void playDefaultRef.current?.();
+      else playDefaultRef.current?.();
       return;
     }
-    if (audio.paused) {
+    if (player.getPlayerState() === YT_STATE.PLAYING) {
+      wantPlayRef.current = false;
+      player.pauseVideo();
+    } else {
       wantPlayRef.current = true;
       setError(null);
-      audio.play().catch(() => {
-        wantPlayRef.current = false;
-      });
-    } else {
-      wantPlayRef.current = false;
-      audio.pause();
+      player.playVideo();
     }
   }, []);
 
   const play = useCallback(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
+    const player = playerRef.current;
+    if (!player) return;
     wantPlayRef.current = true;
     setError(null);
-    if (audio.getAttribute("src")) {
-      audio.play().catch(() => {
-        wantPlayRef.current = false;
-      });
-    } else if (!queueRef.current) {
-      void playDefaultRef.current?.();
-    }
+    if (hasCuedRef.current) player.playVideo();
+    else if (!queueRef.current) void playDefaultRef.current?.();
   }, []);
 
   const seek = useCallback((seconds: number) => {
-    const audio = audioRef.current;
-    if (!audio || !audio.getAttribute("src")) return;
-    const max = Number.isFinite(audio.duration) ? audio.duration : seconds;
-    audio.currentTime = clamp(seconds, 0, max);
-    setTime(audio.currentTime);
+    const player = playerRef.current;
+    if (!player || !hasCuedRef.current) return;
+    const total = player.getDuration();
+    const max = Number.isFinite(total) && total > 0 ? total : seconds;
+    player.seekTo(clamp(seconds, 0, max), true);
+    setTime(clamp(seconds, 0, max));
   }, []);
 
   const setVolume = useCallback((v: number) => {
     const next = clamp(Math.round(v * 100) / 100, 0, 1);
     setVolumeState(next);
-    if (audioRef.current) audioRef.current.volume = next;
+    playerRef.current?.setVolume(Math.round(next * 100));
     try {
       localStorage.setItem(VOLUME_KEY, String(next));
     } catch {
@@ -163,16 +150,18 @@ export default function MusicProvider({
 
   const next = useCallback(() => {
     setError(null);
+    wantPlayRef.current = true;
     go(1);
   }, [go]);
 
   const prev = useCallback(() => {
-    const audio = audioRef.current;
-    if (audio && audio.currentTime > 3) {
+    const player = playerRef.current;
+    if (player && hasCuedRef.current && player.getCurrentTime() > 3) {
       seek(0);
       return;
     }
     setError(null);
+    wantPlayRef.current = true;
     go(-1);
   }, [go, seek]);
 
@@ -181,6 +170,7 @@ export default function MusicProvider({
       wantPlayRef.current = true;
       setError(null);
       if (i === indexRef.current) {
+        hasCuedRef.current && playerRef.current?.seekTo(0, true);
         play();
         return;
       }
@@ -196,6 +186,7 @@ export default function MusicProvider({
       if (!q) return;
       const t = q.tracks[indexRef.current];
       failRef.current += 1;
+      hasCuedRef.current = false;
       if (q.tracks.length > 1 && failRef.current < q.tracks.length) {
         setError(`${reason} “${t?.title ?? "track"}” — skipping`);
         go(1);
@@ -238,9 +229,8 @@ export default function MusicProvider({
           setLoading(null);
           return { ok: false, error: "that link has no playable tracks." };
         }
-        audioRef.current?.pause();
-        genRef.current += 1;
-        clearBlobs();
+        playerRef.current?.stopVideo();
+        hasCuedRef.current = false;
         resolvedRef.current.clear();
         failRef.current = 0;
         wantPlayRef.current = autoplay;
@@ -267,73 +257,22 @@ export default function MusicProvider({
       return null;
     }
     const res = await loadLink(DEFAULT_PLAYLIST_URL, true);
-    if (!res.ok) setError(res.error);
+    if (!res.ok) {
+      setLoading(null);
+      setError(res.error);
+    }
     return res;
   }, [loadLink, play]);
 
   const playDefaultRef = useRef(playDefault);
   playDefaultRef.current = playDefault;
 
-  /* ---------- prefetching upcoming tracks into memory ---------- */
-
-  const MAX_PREFETCH = 3; // blobs kept around, ~3-4 MB each
-
-  const prefetchTrack = useCallback(async (target: Track, gen: number) => {
-    const inFlight = prefetchingRef.current.get(target.key);
-    if (inFlight) return inFlight;
-
-    const job = (async () => {
-      try {
-        let videoId =
-          target.videoId ?? resolvedRef.current.get(target.key) ?? null;
-        if (!videoId) {
-          const q = `${target.artist} ${target.title}`.trim();
-          const res = await fetch(`/api/music/search?q=${encodeURIComponent(q)}`);
-          const data = await res.json().catch(() => ({}));
-          if (gen !== genRef.current) return;
-          if (!res.ok || !data.videoId) return;
-          videoId = String(data.videoId);
-          resolvedRef.current.set(target.key, videoId);
-        }
-        if (blobRef.current.has(videoId)) return;
-
-        // make room, oldest first, never evicting what's loaded right now
-        while (blobOrderRef.current.length >= MAX_PREFETCH) {
-          const oldest = blobOrderRef.current.find(
-            (id) => blobRef.current.get(id) !== audioRef.current?.src,
-          );
-          if (!oldest) break;
-          revokeBlob(oldest);
-        }
-        if (blobOrderRef.current.length >= MAX_PREFETCH) return;
-
-        const res = await fetch(`/api/music/audio?id=${videoId}`);
-        if (!res.ok) return;
-        const blob = await res.blob();
-        if (gen !== genRef.current) return;
-        if (blobRef.current.has(videoId)) return;
-
-        blobRef.current.set(videoId, URL.createObjectURL(blob));
-        blobOrderRef.current.push(videoId);
-      } catch {
-        // best-effort: the track just streams normally when it's due
-      } finally {
-        prefetchingRef.current.delete(target.key);
-      }
-    })();
-
-    prefetchingRef.current.set(target.key, job);
-    return job;
-  }, []);
-
-  const prefetchRef = useRef(prefetchTrack);
-  prefetchRef.current = prefetchTrack;
-
-  /* ---------- audio element lifecycle ---------- */
+  /* ---------- youtube player lifecycle ---------- */
 
   useEffect(() => {
-    const audio = new Audio();
-    audio.preload = "auto";
+    let disposed = false;
+    let player: YTPlayer | null = null;
+
     let stored = 0.8;
     try {
       const raw = localStorage.getItem(VOLUME_KEY);
@@ -342,59 +281,82 @@ export default function MusicProvider({
     } catch {
       // storage unavailable
     }
-    audio.volume = stored;
-    setVolumeState(stored);
-    audioRef.current = audio;
 
-    const onTime = () => setTime(audio.currentTime);
-    const onMeta = () =>
-      setDuration(Number.isFinite(audio.duration) ? audio.duration : 0);
-    const onPlay = () => setPlaying(true);
-    const onPlaying = () => {
-      failRef.current = 0;
-    };
-    const onPause = () => setPlaying(false);
-    const onEnded = () => actionsRef.current.next();
-    const onError = () => {
-      // ignore the error fired when we clear the source ourselves
-      if (!audio.getAttribute("src")) return;
-      actionsRef.current.trackFailed("couldn't play");
-    };
-
-    audio.addEventListener("timeupdate", onTime);
-    audio.addEventListener("durationchange", onMeta);
-    audio.addEventListener("loadedmetadata", onMeta);
-    audio.addEventListener("play", onPlay);
-    audio.addEventListener("playing", onPlaying);
-    audio.addEventListener("pause", onPause);
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
+    loadYouTubeApi()
+      .then((YT) => {
+        if (disposed || !hostRef.current) return;
+        player = new YT.Player(hostRef.current, {
+          width: 160,
+          height: 90,
+          playerVars: {
+            controls: 0,
+            disablekb: 1,
+            playsinline: 1,
+            rel: 0,
+            modestbranding: 1,
+            iv_load_policy: 3,
+          },
+          events: {
+            onReady: () => {
+              if (disposed) return;
+              player?.setVolume(Math.round(stored * 100));
+              setVolumeState(stored);
+              playerRef.current = player;
+              setPlayerReady(true);
+            },
+            onStateChange: (e) => {
+              switch (e.data) {
+                case YT_STATE.PLAYING:
+                  failRef.current = 0;
+                  setPlaying(true);
+                  setLoading(null);
+                  break;
+                case YT_STATE.PAUSED:
+                  setPlaying(false);
+                  break;
+                case YT_STATE.BUFFERING:
+                  if (wantPlayRef.current) setLoading("buffering…");
+                  break;
+                case YT_STATE.ENDED:
+                  // loop: step on in the queue, or replay a one-track queue
+                  if (queueRef.current?.tracks.length === 1) {
+                    wantPlayRef.current = true;
+                    player?.seekTo(0, true);
+                    player?.playVideo();
+                  } else {
+                    actionsRef.current.next();
+                  }
+                  break;
+              }
+            },
+            onError: () => {
+              if (!hasCuedRef.current) return;
+              actionsRef.current.trackFailed("couldn't play");
+            },
+          },
+        });
+      })
+      .catch(() => {
+        if (!disposed) setError("could not load the youtube player. check your connection.");
+      });
 
     return () => {
-      audio.removeEventListener("timeupdate", onTime);
-      audio.removeEventListener("durationchange", onMeta);
-      audio.removeEventListener("loadedmetadata", onMeta);
-      audio.removeEventListener("play", onPlay);
-      audio.removeEventListener("playing", onPlaying);
-      audio.removeEventListener("pause", onPause);
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-      audioRef.current = null;
-      genRef.current += 1;
-      for (const url of blobRef.current.values()) URL.revokeObjectURL(url);
-      blobRef.current.clear();
-      blobOrderRef.current = [];
+      disposed = true;
+      playerRef.current = null;
+      setPlayerReady(false);
+      try {
+        player?.destroy();
+      } catch {
+        // player may already be gone
+      }
     };
   }, []);
 
-  // load the current track whenever the queue or position changes
+  // load the current track whenever the queue, position, or player changes
   useEffect(() => {
-    const audio = audioRef.current;
+    const player = playerRef.current;
     const current = queue?.tracks[index];
-    if (!audio || !current) return;
+    if (!player || !playerReady || !current) return;
     let cancelled = false;
 
     (async () => {
@@ -419,30 +381,32 @@ export default function MusicProvider({
         if (cancelled) return;
       }
 
-      setLoading("buffering…");
       setError(null);
       setTime(0);
       setDuration(current.duration || 0);
-      // a prefetched copy plays instantly; otherwise stream and prefetch ahead
-      const cached = blobRef.current.get(videoId);
-      audio.src = cached ?? `/api/music/audio?id=${videoId}`;
-      audio.load();
+      hasCuedRef.current = true;
       if (wantPlayRef.current) {
-        try {
-          await audio.play();
-        } catch {
-          // autoplay blocked (e.g. after a long resolve): stay paused, the
-          // play button will pick it up
-        }
+        setLoading("buffering…");
+        player.loadVideoById(videoId);
+      } else {
+        setLoading(null);
+        player.cueVideoById(videoId);
       }
-      if (!cancelled) setLoading(null);
 
-      // warm the next track into memory while this one plays
+      // resolve the next track's id ahead of time so skipping is quick
       const list = queue?.tracks ?? [];
       if (list.length > 1) {
         const upcoming = list[(index + 1) % list.length];
-        if (upcoming.key !== current.key) {
-          void prefetchRef.current?.(upcoming, genRef.current);
+        if (upcoming.key !== current.key && upcoming.videoId == null && !resolvedRef.current.has(upcoming.key)) {
+          const q = `${upcoming.artist} ${upcoming.title}`.trim();
+          fetch(`/api/music/search?q=${encodeURIComponent(q)}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d) => {
+              if (d?.videoId && upcoming.key !== current.key) {
+                resolvedRef.current.set(upcoming.key, String(d.videoId));
+              }
+            })
+            .catch(() => {});
         }
       }
     })();
@@ -450,7 +414,21 @@ export default function MusicProvider({
     return () => {
       cancelled = true;
     };
-  }, [queue, index]);
+  }, [queue, index, playerReady]);
+
+  // poll position while something is playing
+  useEffect(() => {
+    if (!playing) return;
+    const id = setInterval(() => {
+      const player = playerRef.current;
+      if (!player) return;
+      const t = player.getCurrentTime();
+      const d = player.getDuration();
+      if (Number.isFinite(t)) setTime(t);
+      if (Number.isFinite(d) && d > 0) setDuration(d);
+    }, 250);
+    return () => clearInterval(id);
+  }, [playing]);
 
   // `reset` confirmed: stop playback and forget the queue
   const firstReset = useRef(true);
@@ -459,15 +437,9 @@ export default function MusicProvider({
       firstReset.current = false;
       return;
     }
-    const audio = audioRef.current;
     wantPlayRef.current = false;
-    if (audio) {
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-    }
-    genRef.current += 1;
-    clearBlobs();
+    hasCuedRef.current = false;
+    playerRef.current?.stopVideo();
     resolvedRef.current.clear();
     failRef.current = 0;
     setQueue(null);
@@ -523,6 +495,13 @@ export default function MusicProvider({
   );
 
   return (
-    <MusicContext.Provider value={value}>{children}</MusicContext.Provider>
+    <MusicContext.Provider value={value}>
+      {children}
+      {/* The IFrame player must stay rendered (not display:none) to keep
+          playing, so it lives offscreen at a fixed spot. */}
+      <div className="yt-host" aria-hidden="true">
+        <div ref={hostRef} />
+      </div>
+    </MusicContext.Provider>
   );
 }
